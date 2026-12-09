@@ -51,7 +51,7 @@ const float INFINITY = 1.0 / 0.0;
 void softmax_warp_inplace(inout float vals[experts_per_thread], const uint limit, const uint lane, const bool use_limit) {
     float max_val = -INFINITY;
 
-    
+
     for (int i = 0; i < experts_per_thread; i++) {
         const uint idx       = lane + i * WARP_SIZE;
         const bool is_active = !use_limit || (idx < limit);
@@ -64,7 +64,7 @@ void softmax_warp_inplace(inout float vals[experts_per_thread], const uint limit
 
     float sum = 0.f;
 
-    
+
     for (int i = 0; i < experts_per_thread; i++) {
         const uint idx       = lane + i * WARP_SIZE;
         const bool is_active = !use_limit || (idx < limit);
@@ -73,7 +73,7 @@ void softmax_warp_inplace(inout float vals[experts_per_thread], const uint limit
             vals[i]         = val;
             sum += val;
         } else {
-            vals[i] = 0.f;
+            vals[i] = -INFINITY;
         }
     }
 
@@ -81,7 +81,7 @@ void softmax_warp_inplace(inout float vals[experts_per_thread], const uint limit
 
     const float inv_sum = 1.0f / sum;
 
-    
+
     for (int i = 0; i < experts_per_thread; i++) {
         const uint idx       = lane + i * WARP_SIZE;
         const bool is_active = !use_limit || (idx < limit);
@@ -104,43 +104,47 @@ void main() {
     const uint lane = gl_SubgroupInvocationID;
 
     float probs[experts_per_thread];
-    
+
     for (int i = 0; i < experts_per_thread; i++) {
         probs[i] = -INFINITY;
     }
 
-    
-    for (uint i = 0; i < n_experts; i += WARP_SIZE) {
+    [[unroll]]
+    for (uint i = 0; i < experts_per_thread * WARP_SIZE; i += WARP_SIZE) {
         const uint expert = i + lane;
-        probs[i / WARP_SIZE] = (n_experts % WARP_SIZE == 0 || expert < n_experts) ? logits[logits_offset + expert] : -INFINITY;
+        probs[i / WARP_SIZE] = (i + WARP_SIZE <= n_experts || expert < n_experts) ? logits[logits_offset + expert] : -INFINITY;
     }
 
     if (gating_func == GATING_FUNC_SOFTMAX) {
         softmax_warp_inplace(probs, n_experts, lane, nexperts_use_push);
     } else if (gating_func == GATING_FUNC_SIGMOID) {
-        
-        for (uint i = 0; i < n_experts; i += WARP_SIZE) {
+        [[unroll]]
+        for (uint i = 0; i < experts_per_thread * WARP_SIZE; i += WARP_SIZE) {
             const uint expert = i + lane;
-            probs[i / WARP_SIZE] = (n_experts % WARP_SIZE == 0 || expert < n_experts) ? 1.f / (1.f + exp(-probs[i / WARP_SIZE])) : -INFINITY;
+            probs[i / WARP_SIZE] = (i + WARP_SIZE <= n_experts || expert < n_experts) ? 1.f / (1.f + exp(-probs[i / WARP_SIZE])) : -INFINITY;
         }
     } else if (gating_func == GATING_FUNC_SQRT_SOFTPLUS) {
         [[unroll]]
-        for (uint i = 0; i < n_experts; i += WARP_SIZE) {
+        for (uint i = 0; i < experts_per_thread * WARP_SIZE; i += WARP_SIZE) {
             const uint expert = i + lane;
             const float val = probs[i / WARP_SIZE];
-            probs[i / WARP_SIZE] = (n_experts % WARP_SIZE == 0 || expert < n_experts) ? sqrt(val > 20.0f ? val : log1p(exp(val))) : -INFINITY;
+            probs[i / WARP_SIZE] = (i + WARP_SIZE <= n_experts || expert < n_experts) ? sqrt(val > 20.0f ? val : log1p(exp(val))) : -INFINITY;
         }
     }
 
     float selection_probs[experts_per_thread];
     if (has_bias != 0) {
-        
-        for (uint i = 0; i < n_experts; i += WARP_SIZE) {
+        [[unroll]]
+        for (int i = 0; i < experts_per_thread; i++) {
+            selection_probs[i] = -INFINITY;
+        }
+        [[unroll]]
+        for (uint i = 0; i < experts_per_thread * WARP_SIZE; i += WARP_SIZE) {
             const uint expert = i + lane;
-            selection_probs[i / WARP_SIZE] = (n_experts % WARP_SIZE == 0 || expert < n_experts) ? probs[i / WARP_SIZE] + bias[bias_offset + expert] : -INFINITY;
+            selection_probs[i / WARP_SIZE] = (i + WARP_SIZE <= n_experts || expert < n_experts) ? probs[i / WARP_SIZE] + bias[bias_offset + expert] : -INFINITY;
         }
     } else {
-        
+
         for (int i = 0; i < experts_per_thread; i++) {
             selection_probs[i] = probs[i];
         }
@@ -154,7 +158,7 @@ void main() {
 
     float output_weights[experts_per_thread];
 
-    
+
     for (int i = 0; i < experts_per_thread; i++) {
         output_weights[i] = 0.f;
     }
@@ -164,17 +168,19 @@ void main() {
         float max_val_s  = selection_probs[0];
         uint   max_expert = lane;
 
-        
-        for (uint i = WARP_SIZE; i < n_experts; i += WARP_SIZE) {
+        // Use the compile-time bound to allow full unrolling and keep
+        // the per-thread arrays in registers. Invalid entries are -INFINITY.
+        [[unroll]]
+        for (uint i = WARP_SIZE; i < experts_per_thread * WARP_SIZE; i += WARP_SIZE) {
             const uint expert = i + lane;
-            if ((n_experts % WARP_SIZE == 0 || expert < n_experts) && selection_probs[i / WARP_SIZE] > max_val_s) {
+            if (selection_probs[i / WARP_SIZE] > max_val_s) {
                 max_val    = probs[i / WARP_SIZE];
                 max_val_s  = selection_probs[i / WARP_SIZE];
                 max_expert = expert;
             }
         }
 
-        
+
         for (uint mask = WARP_SIZE / 2; mask > 0; mask /= 2) {
             const float val    = subgroupShuffleXor(max_val, mask);
             const float val_s  = subgroupShuffleXor(max_val_s, mask);
@@ -203,7 +209,7 @@ void main() {
         wt_sum              = clamp(wt_sum, clamp_min, clamp_max) + norm_bias;
         const float inv_sum = 1.0f / wt_sum;
 
-        
+
         for (uint i = 0; i < experts_per_thread; ++i) {
             output_weights[i] *= inv_sum;
         }
@@ -213,7 +219,7 @@ void main() {
         softmax_warp_inplace(output_weights, n_expert_used, lane, true);
     }
 
-    
+
     for (uint i = 0; i < experts_per_thread; ++i) {
         uint idx = i * WARP_SIZE + lane;
         if (idx < n_expert_used) {
