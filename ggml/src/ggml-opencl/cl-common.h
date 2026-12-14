@@ -301,6 +301,7 @@ struct ggml_backend_opencl_device_context {
     std::string opfilter_str = ""; // regex string for opfilter
     cl_int alignment = 0;
     size_t global_mem_size = 0;
+    size_t alignment = 0;
     size_t max_alloc_size = 0;
 };
 
@@ -499,7 +500,7 @@ struct ggml_backend_opencl_context {
     GPU_FAMILY gpu_family;
     ADRENO_GPU_GEN adreno_gen;
 
-    cl_int alignment;
+    size_t alignment;
     size_t global_mem_size;
     size_t max_alloc_size;
     cl_ulong local_mem_size;
@@ -619,6 +620,8 @@ struct ggml_backend_opencl_context {
     ggml_cl_buffer prealloc_src0;
     ggml_cl_buffer prealloc_src1;
     ggml_cl_buffer prealloc_top_k;
+    ggml_cl_buffer prealloc_cumsum;
+    ggml_cl_buffer prealloc_transpose;
 
     // scratch for the decomposed flash attention prefill, sized per query chunk
     ggml_cl_buffer prealloc_fa_vt;
