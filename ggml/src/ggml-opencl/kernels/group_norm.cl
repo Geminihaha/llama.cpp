@@ -18,6 +18,62 @@
 #define REQD_SUBGROUP_SIZE_128 __attribute__((qcom_reqd_sub_group_size("full")))
 #endif
 
+inline float2 group_norm_stats(
+    global const float * x, uint count, float eps
+#if !(defined(cl_khr_subgroups) && (__OPENCL_VERSION__ >= 300 || !defined(GGML_OPENCL_USE_ADRENO_KERNELS)))
+    , local float * l_sum
+#endif
+) {
+    const uint tid = get_local_id(0);
+    const uint step = get_local_size(0);
+    const uint n4 = count / 4;
+    const bool has_tail = tid < count % 4;
+    const float x_tail = has_tail ? x[4 * n4 + tid] : 0.0f;
+
+    float sum = x_tail;
+    for (uint i = tid; i < n4; i += step) {
+        sum += dot(vload4(i, x), (float4)(1.0f));
+    }
+#if defined(cl_khr_subgroups) && (__OPENCL_VERSION__ >= 300 || !defined(GGML_OPENCL_USE_ADRENO_KERNELS))
+    const float mean = sub_group_reduce_add(sum) / count;
+#else
+    l_sum[tid] = sum;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    for (uint i = step / 2; i > 0; i /= 2) {
+        if (tid < i) {
+            l_sum[tid] += l_sum[tid + i];
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+    const float mean = l_sum[0] / count;
+    barrier(CLK_LOCAL_MEM_FENCE);
+#endif
+
+    const float d_tail = has_tail ? x_tail - mean : 0.0f;
+    float sum_sq = d_tail * d_tail;
+    for (uint i = tid; i < n4; i += step) {
+        const float4 d = vload4(i, x) - mean;
+        sum_sq += dot(d, d);
+    }
+#if defined(cl_khr_subgroups) && (__OPENCL_VERSION__ >= 300 || !defined(GGML_OPENCL_USE_ADRENO_KERNELS))
+    const float var = sub_group_reduce_add(sum_sq) / count;
+#else
+    l_sum[tid] = sum_sq;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    for (uint i = step / 2; i > 0; i /= 2) {
+        if (tid < i) {
+            l_sum[tid] += l_sum[tid + i];
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+    const float var = l_sum[0] / count;
+#endif
+
+    // For in-place output, finish all vector reads before the scalar writes.
+    barrier(CLK_GLOBAL_MEM_FENCE);
+    return (float2)(mean, rsqrt(var + eps));
+}
+
 // Workgroup must be a subgroup
 #ifdef INTEL_GPU
 REQD_SUBGROUP_SIZE_32
@@ -39,63 +95,18 @@ kernel void kernel_group_norm(
     src0 += get_group_id(1) * ne;
     dst  += get_group_id(1) * ne;
 
-    int start = get_group_id(0) * group_size;
-    int end   = start + group_size;
-
-    start += get_local_id(0);
-
-    if (end >= ne) {
-        end = ne;
-    }
-
-    float tmp = 0.0f;
-
-    for (int j = start; j < end; j += get_local_size(0)) {
-        tmp += src0[j];
-    }
-
-#if defined(cl_khr_subgroups) && (__OPENCL_VERSION__ >= 300 || !defined(GGML_OPENCL_USE_ADRENO_KERNELS))
-    tmp = sub_group_reduce_add(tmp);
-#else
+#if !(defined(cl_khr_subgroups) && (__OPENCL_VERSION__ >= 300 || !defined(GGML_OPENCL_USE_ADRENO_KERNELS)))
     local float l_sum[1024];
-    l_sum[get_local_id(0)] = tmp;
-    barrier(CLK_LOCAL_MEM_FENCE);
-    for (int i = get_local_size(0) / 2; i > 0; i /= 2) {
-        if (get_local_id(0) < i) {
-            l_sum[get_local_id(0)] += l_sum[get_local_id(0) + i];
-        }
-        barrier(CLK_LOCAL_MEM_FENCE);
-    }
-    tmp = l_sum[0];
 #endif
-
-    const float mean = tmp / group_size;
-    tmp = 0.0f;
-
-    for (int j = start; j < end; j += get_local_size(0)) {
-        float xi = src0[j] - mean;
-        dst[j] = xi;
-        tmp += xi * xi;
-    }
-
+    const int base = get_group_id(0) * group_size;
+    const uint count = min(group_size, ne - base);
 #if defined(cl_khr_subgroups) && (__OPENCL_VERSION__ >= 300 || !defined(GGML_OPENCL_USE_ADRENO_KERNELS))
-    tmp = sub_group_reduce_add(tmp);
+    const float2 mean_scale = group_norm_stats(src0 + base, count, eps);
 #else
-    l_sum[get_local_id(0)] = tmp;
-    barrier(CLK_LOCAL_MEM_FENCE);
-    for (int i = get_local_size(0) / 2; i > 0; i /= 2) {
-        if (get_local_id(0) < i) {
-            l_sum[get_local_id(0)] += l_sum[get_local_id(0) + i];
-        }
-        barrier(CLK_LOCAL_MEM_FENCE);
-    }
-    tmp = l_sum[0];
+    const float2 mean_scale = group_norm_stats(src0 + base, count, eps, l_sum);
 #endif
-
-    const float variance = tmp / group_size;
-    const float scale = 1.0f/sqrt(variance + eps);
-    for (int j = start; j < end; j += get_local_size(0)) {
-        dst[j] *= scale;
+    for (uint j = base + get_local_id(0); j < base + count; j += get_local_size(0)) {
+        dst[j] = (src0[j] - mean_scale.x) * mean_scale.y;
     }
 }
 
@@ -121,46 +132,17 @@ kernel void kernel_group_norm_mul_add(
     src2 = (global float *)((global char *)src2 + offset2) + (ulong)get_group_id(1)*ne;
     dst  = (global float *)((global char *)dst  + offsetd) + (ulong)get_group_id(1)*ne;
 
-    int start = get_group_id(0) * group_size;
-    int end = start + group_size;
-    if (end > ne) {
-        end = ne;
-    }
-
-    float sum = 0.0f;
-    float sum_sq = 0.0f;
-
-    for (int j = start + get_local_id(0); j < end; j += get_local_size(0)) {
-        float val = src0[j];
-        sum += val;
-        sum_sq += val*val;
-    }
-
-#if defined(cl_khr_subgroups) && (__OPENCL_VERSION__ >= 300 || !defined(GGML_OPENCL_USE_ADRENO_KERNELS))
-    sum = sub_group_reduce_add(sum);
-    sum_sq = sub_group_reduce_add(sum_sq);
-#else
+#if !(defined(cl_khr_subgroups) && (__OPENCL_VERSION__ >= 300 || !defined(GGML_OPENCL_USE_ADRENO_KERNELS)))
     local float l_sum[1024];
-    local float l_sum_sq[1024];
-    l_sum[get_local_id(0)] = sum;
-    l_sum_sq[get_local_id(0)] = sum_sq;
-    barrier(CLK_LOCAL_MEM_FENCE);
-    for (int i = get_local_size(0) / 2; i > 0; i /= 2) {
-        if (get_local_id(0) < i) {
-            l_sum[get_local_id(0)] += l_sum[get_local_id(0) + i];
-            l_sum_sq[get_local_id(0)] += l_sum_sq[get_local_id(0) + i];
-        }
-        barrier(CLK_LOCAL_MEM_FENCE);
-    }
-    sum = l_sum[0];
-    sum_sq = l_sum_sq[0];
 #endif
-
-    const float mean = sum / group_size;
-    const float var = sum_sq / group_size - mean * mean;
-    const float scale = rsqrt(var + eps);
-
-    for (int j = start + get_local_id(0); j < end; j += get_local_size(0)) {
-        dst[j] = ((src0[j] - mean) * scale) * src1[j] + src2[j];
+    const int base = get_group_id(0) * group_size;
+    const uint count = min(group_size, ne - base);
+#if defined(cl_khr_subgroups) && (__OPENCL_VERSION__ >= 300 || !defined(GGML_OPENCL_USE_ADRENO_KERNELS))
+    const float2 mean_scale = group_norm_stats(src0 + base, count, eps);
+#else
+    const float2 mean_scale = group_norm_stats(src0 + base, count, eps, l_sum);
+#endif
+    for (uint j = base + get_local_id(0); j < base + count; j += get_local_size(0)) {
+        dst[j] = (src0[j] - mean_scale.x) * mean_scale.y * src1[j] + src2[j];
     }
 }
