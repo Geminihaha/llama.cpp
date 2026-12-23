@@ -74,6 +74,7 @@ inline float2 group_norm_stats(
     return (float2)(mean, rsqrt(var + eps));
 }
 
+#if !defined(GGML_CL_ONLY) || GGML_CL_ONLY == 1
 // Workgroup must be a subgroup
 #ifdef INTEL_GPU
 REQD_SUBGROUP_SIZE_32
@@ -109,7 +110,9 @@ kernel void kernel_group_norm(
         dst[j] = (src0[j] - mean_scale.x) * mean_scale.y;
     }
 }
+#endif
 
+#if !defined(GGML_CL_ONLY) || GGML_CL_ONLY == 2
 //------------------------------------------------------------------------------
 // group_norm_mul_add
 //------------------------------------------------------------------------------
@@ -146,3 +149,4 @@ kernel void kernel_group_norm_mul_add(
         dst[j] = (src0[j] - mean_scale.x) * mean_scale.y * src1[j] + src2[j];
     }
 }
+#endif
